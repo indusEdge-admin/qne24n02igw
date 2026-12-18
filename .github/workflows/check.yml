@@ -71,6 +71,15 @@ jobs:
           echo '{}' | "$HOME/.local/bin/cheta" hook run --hook stop --harness claude-code
           echo "hook run exit 0"
 
+      - name: reinstall the same version over itself
+        run: |
+          export HOME="$RUNNER_TEMP/h1"
+          curl -fsSL https://cheta.sh/install.sh | /bin/bash
+          "$HOME/.local/bin/cheta" --version
+          target="$(readlink "$HOME/.local/bin/cheta")"
+          if [ "$(uname -m)" = arm64 ]; then codesign --verify --strict --verbose=2 "$target"; fi
+          "$HOME/.local/bin/cheta" hooks status
+
       - name: upgrade
         run: |
           if [ -z "$FROM" ]; then
