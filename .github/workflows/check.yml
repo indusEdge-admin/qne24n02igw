@@ -1,0 +1,103 @@
+name: check
+
+on:
+  workflow_dispatch:
+    inputs:
+      from:
+        description: "Older version to install first and upgrade from (empty: only check that upgrade on the latest is a no-op)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      # Stock macOS tools only: /bin/bash 3.2, BSD tar/awk/sed, LibreSSL,
+      # shasum. Homebrew's bash, coreutils and OpenSSL stay off PATH.
+      PATH: /usr/bin:/bin:/usr/sbin:/sbin
+      FROM: ${{ inputs.from }}
+    defaults:
+      run:
+        shell: /bin/bash -euo pipefail {0}
+    steps:
+      - name: machine
+        run: |
+          sw_vers
+          uname -a
+          sysctl -n machdep.cpu.brand_string || true
+          /bin/bash --version | head -n 1
+          openssl version
+          command -v sha256sum || echo "no sha256sum (shasum will be used)"
+
+      - name: install latest with the public command
+        run: |
+          export HOME="$RUNNER_TEMP/h1"
+          mkdir -p "$HOME"
+          curl -fsSL https://cheta.sh/install.sh | /bin/bash 2>&1 | tee "$RUNNER_TEMP/install.log"
+          launcher="$HOME/.local/bin/cheta"
+          test -L "$launcher"
+          target="$(readlink "$launcher")"
+          echo "launcher -> $target"
+          case "$target" in "$HOME/.local/share/cheta-sh/versions/"*/cheta) ;; *) echo "unexpected layout"; exit 1 ;; esac
+          "$launcher" --version
+          file "$target"
+          want=$(uname -m); [ "$want" = x86_64 ] && want=amd64
+          "$launcher" --version | grep -q "darwin/$want"
+          echo "--- xattrs (launcher, binary)"
+          xattr -l "$launcher" || true
+          xattr -l "$target" || true
+          if xattr -p com.apple.quarantine "$target" >/dev/null 2>&1; then echo "quarantine attribute present"; exit 1; fi
+          echo "--- signature"
+          codesign -dv --verbose=4 "$target" 2>&1 || true
+          if [ "$(uname -m)" = arm64 ]; then codesign --verify --strict --verbose=2 "$target"; fi
+          spctl --assess --type execute --verbose "$target" 2>&1 || echo "spctl: not assessed as notarized (expected)"
+
+      - name: hooks into a fake Claude Code profile
+        run: |
+          export HOME="$RUNNER_TEMP/h1"
+          mkdir -p "$HOME/.claude"
+          echo '{}' > "$HOME/.claude/settings.json"
+          "$HOME/.local/bin/cheta" hooks install
+          cat "$HOME/.claude/settings.json"
+          "$HOME/.local/bin/cheta" hooks status
+          echo '{}' | "$HOME/.local/bin/cheta" hook run --hook stop --harness claude-code
+          echo "hook run exit 0"
+
+      - name: upgrade
+        run: |
+          if [ -z "$FROM" ]; then
+            export HOME="$RUNNER_TEMP/h1"
+            "$HOME/.local/bin/cheta" upgrade
+            "$HOME/.local/bin/cheta" --version
+            exit 0
+          fi
+          export HOME="$RUNNER_TEMP/h2"
+          mkdir -p "$HOME"
+          curl -fsSL https://cheta.sh/install.sh | /bin/bash -s "$FROM"
+          "$HOME/.local/bin/cheta" --version | grep -q "$FROM"
+          "$HOME/.local/bin/cheta" upgrade
+          latest=$(curl -fsSL https://cheta.sh/releases/latest.json | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+          "$HOME/.local/bin/cheta" --version | grep -q "$latest"
+          target="$(readlink "$HOME/.local/bin/cheta")"
+          echo "launcher -> $target"
+          if xattr -p com.apple.quarantine "$target" >/dev/null 2>&1; then echo "quarantine attribute present"; exit 1; fi
+          if [ "$(uname -m)" = arm64 ]; then codesign --verify --strict --verbose=2 "$target"; fi
+
+      - name: install under Rosetta picks arm64
+        if: runner.arch == 'ARM64'
+        run: |
+          if ! arch -x86_64 /usr/bin/true 2>/dev/null; then echo "Rosetta is not installed on this runner; skipped"; exit 0; fi
+          export HOME="$RUNNER_TEMP/h3"
+          mkdir -p "$HOME"
+          curl -fsSL https://cheta.sh/install.sh -o "$RUNNER_TEMP/install.sh"
+          arch -x86_64 /bin/bash "$RUNNER_TEMP/install.sh"
+          file "$(readlink "$HOME/.local/bin/cheta")" | grep -q arm64
+          "$HOME/.local/bin/cheta" --version | grep -q darwin/arm64
